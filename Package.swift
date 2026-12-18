@@ -17,6 +17,7 @@ let package = Package(
         .target(name: "Tulis", dependencies: ["TulisCore"]),
         // Model dan format file, hanya Foundation, jalan juga di Linux.
         .target(name: "TulisCore"),
+        .testTarget(name: "TulisIOSTests", dependencies: ["Tulis", "TulisCore"]),
         .testTarget(
             name: "TulisCoreTests",
             dependencies: ["TulisCore"],

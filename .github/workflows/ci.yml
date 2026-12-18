@@ -28,3 +28,12 @@ jobs:
           -destination 'generic/platform=iOS Simulator'
           -skipMacroValidation
           CODE_SIGNING_ALLOWED=NO
+      - name: Uji PencilKit dan ekspor di iPhone Simulator
+        run: |
+          device=$(xcrun simctl list devices available -j | jq -er '
+            [.devices | to_entries[] | select(.key | contains("SimRuntime.iOS-"))
+             | .value[] | select(.name | startswith("iPhone"))][0].udid')
+          xcodebuild test -scheme Tulis \
+            -destination "platform=iOS Simulator,id=$device" \
+            -only-testing:TulisIOSTests -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO

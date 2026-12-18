@@ -148,6 +148,7 @@ public final class NotebookRepository: @unchecked Sendable {
         )
 
         let dir = notebookDir(id: finalId)
+        guard !FileManager.default.fileExists(atPath: dir.path) else { throw CocoaError(.fileWriteFileExists) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try writeMeta(meta: meta)
         return meta
@@ -200,7 +201,7 @@ public final class NotebookRepository: @unchecked Sendable {
             }
             let mf = entry.appendingPathComponent("meta.json", isDirectory: false)
             guard let data = try? Data(contentsOf: mf),
-                  let meta = NotebookMeta.parse(data: data) else {
+                  let meta = NotebookMeta.parse(data: data), meta.id == entry.lastPathComponent else {
                 continue
             }
             result.append(meta)
@@ -218,12 +219,17 @@ public final class NotebookRepository: @unchecked Sendable {
     }
 
     public func readPage(id: String, index: Int) -> Data? {
+        return try? loadPageData(id: id, index: index)
+    }
+
+    public func loadPageData(id: String, index: Int) throws -> Data? {
         lock.lock()
         defer { lock.unlock() }
-
-        let url = pageFile(id: id, index: index)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return try? Data(contentsOf: url)
+        do {
+            return try Data(contentsOf: pageFile(id: id, index: index))
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
     }
 
     public func writePage(id: String, index: Int, data: Data) throws {
@@ -238,59 +244,76 @@ public final class NotebookRepository: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        let target = pageFile(id: id, index: index)
-        if FileManager.default.fileExists(atPath: target.path) {
-            try? FileManager.default.removeItem(at: target)
+        guard var meta = readMeta(id: id), meta.pageCount == pageCount,
+              pageCount > 1, (0..<pageCount).contains(index) else {
+            throw NotebookRepositoryError.notFound(id)
         }
-        let thumbTarget = pageThumbFile(id: id, index: index)
-        if FileManager.default.fileExists(atPath: thumbTarget.path) {
-            try? FileManager.default.removeItem(at: thumbTarget)
-        }
-
-        for k in (index + 1)..<pageCount {
-            let oldFile = pageFile(id: id, index: k)
-            let newFile = pageFile(id: id, index: k - 1)
-            if FileManager.default.fileExists(atPath: oldFile.path) {
-                try? FileManager.default.removeItem(at: newFile)
-                try? FileManager.default.moveItem(at: oldFile, to: newFile)
+        let fm = FileManager.default
+        let staging = notebookDir(id: id).appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        var moves: [(URL, URL)] = []
+        do {
+            for page in index..<pageCount {
+                for file in [pageFile, pageThumbFile] {
+                    let source = file(id, page)
+                    guard fm.fileExists(atPath: source.path) else { continue }
+                    let destination = page == index
+                        ? staging.appendingPathComponent(source.lastPathComponent)
+                        : file(id, page - 1)
+                    try fm.moveItem(at: source, to: destination)
+                    moves.append((source, destination))
+                }
             }
-
-            let oldThumb = pageThumbFile(id: id, index: k)
-            let newThumb = pageThumbFile(id: id, index: k - 1)
-            if FileManager.default.fileExists(atPath: oldThumb.path) {
-                try? FileManager.default.removeItem(at: newThumb)
-                try? FileManager.default.moveItem(at: oldThumb, to: newThumb)
+            meta.pageCount -= 1
+            meta.lastPage = min(index, meta.pageCount - 1)
+            meta.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+            try writeMeta(meta: meta)
+        } catch {
+            for (source, destination) in moves.reversed() {
+                try fm.moveItem(at: destination, to: source)
             }
+            try? fm.removeItem(at: staging)
+            throw error
         }
+        try? fm.removeItem(at: staging)
     }
 
     public func insertPage(id: String, index: Int, pageCount: Int, data: Data) throws {
         lock.lock()
         defer { lock.unlock() }
 
-        if pageCount - 2 >= index {
-            for k in stride(from: pageCount - 2, through: index, by: -1) {
-                let src = pageFile(id: id, index: k)
-                let dst = pageFile(id: id, index: k + 1)
-                if FileManager.default.fileExists(atPath: src.path) {
-                    try? FileManager.default.removeItem(at: dst)
-                    try? FileManager.default.moveItem(at: src, to: dst)
-                }
-
-                let srcThumb = pageThumbFile(id: id, index: k)
-                let dstThumb = pageThumbFile(id: id, index: k + 1)
-                if FileManager.default.fileExists(atPath: srcThumb.path) {
-                    try? FileManager.default.removeItem(at: dstThumb)
-                    try? FileManager.default.moveItem(at: srcThumb, to: dstThumb)
+        guard var meta = readMeta(id: id), pageCount >= 2, meta.pageCount == pageCount - 1,
+              (0..<pageCount).contains(index) else {
+            throw NotebookRepositoryError.notFound(id)
+        }
+        let fm = FileManager.default
+        var moves: [(URL, URL)] = []
+        var written = false
+        do {
+            for page in stride(from: pageCount - 2, through: index, by: -1) {
+                for file in [pageFile, pageThumbFile] {
+                    let source = file(id, page)
+                    guard fm.fileExists(atPath: source.path) else { continue }
+                    let destination = file(id, page + 1)
+                    try fm.moveItem(at: source, to: destination)
+                    moves.append((source, destination))
                 }
             }
-        }
-
-        try writePage(id: id, index: index, data: data)
-
-        if var meta = readMeta(id: id) {
+            guard !fm.fileExists(atPath: pageFile(id: id, index: index).path) else {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            try writePage(id: id, index: index, data: data)
+            written = true
             meta.pageCount = pageCount
+            meta.lastPage = index
+            meta.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
             try writeMeta(meta: meta)
+        } catch {
+            if written { try fm.removeItem(at: pageFile(id: id, index: index)) }
+            for (source, destination) in moves.reversed() {
+                try fm.moveItem(at: destination, to: source)
+            }
+            throw error
         }
     }
 
@@ -358,7 +381,7 @@ public final class NotebookRepository: @unchecked Sendable {
         try FileManager.default.createDirectory(at: trashDir, withIntermediateDirectories: true)
         let dst = trashNotebookDir(id: id)
         if FileManager.default.fileExists(atPath: dst.path) {
-            try FileManager.default.removeItem(at: dst)
+            throw CocoaError(.fileWriteFileExists)
         }
 
         try FileManager.default.moveItem(at: src, to: dst)
@@ -383,7 +406,7 @@ public final class NotebookRepository: @unchecked Sendable {
             }
             let mf = entry.appendingPathComponent("meta.json", isDirectory: false)
             guard let data = try? Data(contentsOf: mf),
-                  let meta = NotebookMeta.parse(data: data) else {
+                  let meta = NotebookMeta.parse(data: data), meta.id == entry.lastPathComponent else {
                 continue
             }
             let deletedAtURL = entry.appendingPathComponent("deleted_at", isDirectory: false)
@@ -413,7 +436,7 @@ public final class NotebookRepository: @unchecked Sendable {
 
         let dst = notebookDir(id: id)
         if FileManager.default.fileExists(atPath: dst.path) {
-            try FileManager.default.removeItem(at: dst)
+            throw CocoaError(.fileWriteFileExists)
         }
 
         try FileManager.default.moveItem(at: src, to: dst)
@@ -680,7 +703,7 @@ public final class NotebookRepository: @unchecked Sendable {
             guard entry.lastPathComponent != ".trash" else { continue }
             let mf = entry.appendingPathComponent("meta.json", isDirectory: false)
             guard let data = try? Data(contentsOf: mf),
-                  var meta = NotebookMeta.parse(data: data) else {
+                  var meta = NotebookMeta.parse(data: data), meta.id == entry.lastPathComponent else {
                 continue
             }
             if meta.folderId == id {
@@ -732,5 +755,79 @@ public final class NotebookRepository: @unchecked Sendable {
         _ = excluded
         _ = url
         #endif
+    }
+}
+
+extension NotebookRepository {
+    func installVaultStaging(
+        stagingURL: URL,
+        summary: NotebookArchiveSummary,
+        replaceExisting: Bool
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let fm = FileManager.default
+        try fm.createDirectory(at: notebooksDir, withIntermediateDirectories: true)
+        let target = notebookDir(id: summary.id)
+        let archiveID = UUID().uuidString.lowercased()
+        let backup = trashNotebookDir(id: archiveID)
+        let replacing = fm.fileExists(atPath: target.path)
+        var original: NotebookMeta?
+        if replacing {
+            guard replaceExisting else { throw CocoaError(.fileWriteFileExists) }
+            guard let local = readMeta(id: summary.id) else { throw CocoaError(.fileReadCorruptFile) }
+            original = local
+            try fm.createDirectory(at: trashDir, withIntermediateDirectories: true)
+            try fm.moveItem(at: target, to: backup)
+        }
+        var installed = false
+        do {
+            if var archived = original {
+                archived.id = archiveID
+                try atomicWrite(to: trashMetaFile(id: archiveID), data: archived.serialize())
+                let deletedAt = String(Int64(Date().timeIntervalSince1970 * 1000))
+                try deletedAt.write(to: backup.appendingPathComponent("deleted_at"), atomically: true, encoding: .utf8)
+            }
+            try fm.moveItem(at: stagingURL, to: target)
+            installed = true
+            try restoreVaultFolders(path: summary.folderPath, notebookId: summary.id)
+        } catch {
+            if installed { try fm.moveItem(at: target, to: stagingURL) }
+            if let original {
+                try atomicWrite(to: trashMetaFile(id: archiveID), data: original.serialize())
+                try fm.moveItem(at: backup, to: target)
+            }
+            throw error
+        }
+    }
+
+    private func restoreVaultFolders(path: [(id: String, name: String)], notebookId: String) throws {
+        var folders = listFolders()
+        var parentId: String? = nil
+        var changed = false
+        for (fid, fname) in path {
+            if !folders.contains(where: { $0.id == fid }) {
+                let duplicate = folders.contains {
+                    $0.parentId == parentId && $0.name.caseInsensitiveCompare(fname) == .orderedSame
+                }
+                let finalName = duplicate ? "\(fname) (pulih)" : fname
+                folders.append(
+                    Folder(
+                        id: fid,
+                        name: finalName,
+                        parentId: parentId,
+                        createdAt: Int64(Date().timeIntervalSince1970 * 1000.0)
+                    )
+                )
+                changed = true
+            }
+            parentId = fid
+        }
+        if changed {
+            try writeFolders(folders)
+        }
+        guard var meta = readMeta(id: notebookId) else { return }
+        meta.folderId = parentId
+        try writeMeta(meta: meta)
     }
 }

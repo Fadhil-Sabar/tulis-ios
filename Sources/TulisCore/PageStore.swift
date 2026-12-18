@@ -13,7 +13,7 @@ public struct BinaryPageStore: PageStore {
     }
 
     public func load(notebookId: String, pageIndex: Int) throws -> PageContent? {
-        guard let data = repository.readPage(id: notebookId, index: pageIndex) else { return nil }
+        guard let data = try repository.loadPageData(id: notebookId, index: pageIndex) else { return nil }
         return try PageCodec.decode(data)
     }
 

@@ -13,6 +13,7 @@ public enum PageCodec {
     public static let magic: UInt32 = 0x494E4B50
     public static let version1: UInt8 = 1
     public static let version2: UInt8 = 2
+    public static let version3: UInt8 = 3
 
     public static let maxStrokes = 1_000_000
     public static let maxPointsPerStroke = 1_000_000
@@ -31,7 +32,7 @@ public enum PageCodec {
     public static func encode(_ page: PageContent) -> Data {
         var writer = ByteWriter()
         writer.writeUInt32(magic)
-        writer.writeUInt8(version2)
+        writer.writeUInt8(page.images.isEmpty ? version2 : version3)
 
         writer.writeInt32(Int32(page.strokes.count))
         for stroke in page.strokes {
@@ -74,6 +75,19 @@ public enum PageCodec {
             writer.writeData(utf8Data)
         }
 
+        if !page.images.isEmpty {
+            writer.writeInt32(Int32(page.images.count))
+            for image in page.images {
+                writer.writeFloat(image.cx)
+                writer.writeFloat(image.cy)
+                writer.writeFloat(image.width)
+                writer.writeFloat(image.height)
+                writer.writeFloat(image.rotationDeg)
+                let name = Data(image.name.utf8)
+                writer.writeInt32(Int32(name.count))
+                writer.writeData(name)
+            }
+        }
         return writer.data
     }
 
@@ -89,7 +103,7 @@ public enum PageCodec {
         if ver == version1 {
             throw PageCodecError.unsupportedV1
         }
-        guard ver == version2 else {
+        guard ver == version2 || ver == version3 else {
             throw PageCodecError.unsupportedVersion(Int(ver))
         }
 
@@ -215,7 +229,24 @@ public enum PageCodec {
             )
         }
 
-        return PageContent(strokes: strokes, texts: texts)
+        var images: [PageImage] = []
+        if ver == version3 {
+            let count = try reader.readInt32("imageCount")
+            guard (0...10_000).contains(count) else { throw PageCodecError.limitExceeded("imageCount") }
+            for _ in 0..<count {
+                let cx = try reader.readFloat("image.cx")
+                let cy = try reader.readFloat("image.cy")
+                let width = try reader.readFloat("image.w")
+                let height = try reader.readFloat("image.h")
+                let rotation = try reader.readFloat("image.rotationDeg")
+                let size = try reader.readInt32("image.nameLength")
+                guard (1...64).contains(size) else { throw PageCodecError.limitExceeded("image.nameLength") }
+                let bytes = try reader.readBytes(count: Int(size), field: "image.name")
+                images.append(try PageImage(name: String(decoding: bytes, as: UTF8.self), cx: cx, cy: cy,
+                                            width: width, height: height, rotationDeg: rotation))
+            }
+        }
+        return PageContent(strokes: strokes, texts: texts, images: images)
     }
 }
 
@@ -310,7 +341,9 @@ private struct ByteReader {
             ptr.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian
         }
         offset += 4
-        return Float(bitPattern: bits)
+        let value = Float(bitPattern: bits)
+        guard value.isFinite, abs(value) <= 1_000_000_000 else { throw PageCodecError.limitExceeded(field) }
+        return value
     }
 
     mutating func readBytes(count: Int, field: String) throws -> Data {

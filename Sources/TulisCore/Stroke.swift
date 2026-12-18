@@ -182,13 +182,37 @@ public struct Stroke: Equatable, Sendable, Codable {
     }
 }
 
+public struct PageImage: Equatable, Sendable, Codable {
+    public let name: String
+    public let cx: Float
+    public let cy: Float
+    public let width: Float
+    public let height: Float
+    public let rotationDeg: Float
+
+    public init(name: String, cx: Float, cy: Float, width: Float, height: Float, rotationDeg: Float) throws {
+        guard name.utf8.count <= 64, name.range(of: #"^img_[0-9a-f]{40}\.(webp|png|jpg)\z"#, options: .regularExpression) != nil,
+              cx.isFinite, cy.isFinite, rotationDeg.isFinite, width.isFinite, width > 0, height.isFinite, height > 0 else {
+            throw PageCodecError.limitExceeded("image")
+        }
+        self.name = name
+        self.cx = cx
+        self.cy = cy
+        self.width = width
+        self.height = height
+        self.rotationDeg = rotationDeg
+    }
+}
+
 public struct PageContent: Equatable, Sendable, Codable {
     public var strokes: [Stroke]
     public var texts: [TextItem]
+    public var images: [PageImage]
 
-    public init(strokes: [Stroke] = [], texts: [TextItem] = []) {
+    public init(strokes: [Stroke] = [], texts: [TextItem] = [], images: [PageImage] = []) {
         self.strokes = strokes
         self.texts = texts
+        self.images = images
     }
 }
 

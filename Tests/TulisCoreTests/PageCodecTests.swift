@@ -215,11 +215,11 @@ import Testing
             try PageCodec.decode(v1Data)
         }
 
-        // 3. Unsupported version 3
-        var v3Data = validData
-        v3Data[4] = 3
-        #expect(throws: PageCodecError.unsupportedVersion(3)) {
-            try PageCodec.decode(v3Data)
+        // 3. Unsupported version 4
+        var v4Data = validData
+        v4Data[4] = 4
+        #expect(throws: PageCodecError.unsupportedVersion(4)) {
+            try PageCodec.decode(v4Data)
         }
 
         // 4. Truncated header

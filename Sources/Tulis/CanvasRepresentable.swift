@@ -16,11 +16,21 @@ public struct CanvasRepresentable: UIViewRepresentable {
     public func makeUIView(context: Context) -> InfiniteCanvasContainerView {
         let view = InfiniteCanvasContainerView()
 
+        view.configure(
+            mode: editorState.notebookMeta.mode,
+            orientation: editorState.notebookMeta.orientation,
+            pageCount: editorState.notebookMeta.pageCount
+        )
         view.setPaper(style: editorState.notebookMeta.paperStyle, spacing: editorState.notebookMeta.paperSpacing)
 
         view.onDrawingChanged = { [weak view] in
             guard let view = view else { return }
             editorState.handleDrawingChanged(from: view)
+        }
+
+        view.onPagedDrawingChanged = { [weak view] changedPages in
+            guard let view = view else { return }
+            editorState.handlePagedDrawingChanged(pages: changedPages, from: view)
         }
 
         view.onViewportChanged = { scale, tx, ty in

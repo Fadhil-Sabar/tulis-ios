@@ -5,6 +5,19 @@ import TulisCore
 public struct EditorInfiniteView: View {
     @ObservedObject var viewModel: EditorViewModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dismiss) private var dismiss
+    @State private var overview: (image: UIImage, world: CGRect)?
+    private struct ObjectSession: Identifiable {
+        let id: Int
+        let center: CGPoint
+        let texts: [TextItem]
+        let images: [PageImage]
+        let strokes: [Stroke]
+    }
+
+    @State private var objects: ObjectSession?
+    @State private var showPages = false
+    @State private var showDeleteConfirmation = false
 
     public init(viewModel: EditorViewModel) {
         self.viewModel = viewModel
@@ -14,7 +27,7 @@ public struct EditorInfiniteView: View {
         ZStack {
             CanvasRepresentable(editorState: viewModel)
                 .ignoresSafeArea()
-                .allowsHitTesting(viewModel.loadError == nil)
+                .allowsHitTesting(viewModel.loadError == nil || viewModel.notebookMeta.mode == .paged)
 
             if let message = viewModel.loadError {
                 Text(message)
@@ -35,11 +48,62 @@ public struct EditorInfiniteView: View {
                 HStack {
                     centerButton
                     Spacer()
+                    Button {
+                        guard let view = viewModel.canvasContainerView else { return }
+                        let vp = view.currentViewport()
+                        let index = viewModel.currentPageIndex
+                        let offset = view.pageStack?.offsetY(for: index) ?? 0
+                        var x = (Float(view.bounds.midX) - vp.tx) / vp.scale
+                        var y = (Float(view.bounds.midY) - vp.ty) / vp.scale - offset
+                        if let stack = view.pageStack {
+                            x = min(max(x, 0), stack.pageWidth)
+                            y = min(max(y, 0), stack.pageHeight)
+                        }
+                        overview = nil
+                        objects = ObjectSession(id: index, center: CGPoint(x: CGFloat(x), y: CGFloat(y)),
+                                                texts: viewModel.loadedTexts, images: viewModel.loadedImages,
+                                                strokes: view.pageStack == nil ? view.extractStrokes() : view.extractStrokes(forPage: index))
+                    } label: {
+                        Image(systemName: "text.badge.plus").frame(width: 40, height: 38)
+                            .background(Color(uiColor: TulisPalette.uiCard), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .disabled(viewModel.loadError != nil)
+                    .accessibilityLabel("Teks dan gambar")
+                    if viewModel.notebookMeta.mode == .infinite {
+                        Button {
+                            overview = overview == nil ? viewModel.preview() : nil
+                        } label: {
+                            Image(systemName: "map").frame(width: 40, height: 38)
+                                .background(Color(uiColor: TulisPalette.uiCard), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .accessibilityLabel("Peta mini")
+                    }
                     zoomIndicator
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
 
+                if viewModel.notebookMeta.mode == .paged {
+                    pageControls.padding(.top, 8)
+                }
+                if let overview {
+                    Image(uiImage: overview.image)
+                        .resizable().frame(width: 180, height: 180)
+                        .border(Color(uiColor: TulisPalette.uiInk))
+                        .onTapGesture { location in
+                            let x = overview.world.minX + location.x * overview.world.width / 180
+                            let y = overview.world.minY + location.y * overview.world.height / 180
+                            viewModel.navigate(to: CGPoint(x: x, y: y))
+                            self.overview = nil
+                        }
+                        .accessibilityLabel("Ketuk posisi tujuan pada peta")
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.trailing, 16)
+                }
+                if let error = viewModel.saveError {
+                    Button(error) { viewModel.saveNow() }
+                        .padding(8).background(.regularMaterial)
+                }
                 Spacer()
 
                 if viewModel.showToolOptions {
@@ -60,10 +124,75 @@ public struct EditorInfiniteView: View {
                 viewModel.saveThumbnail()
             }
         }
+        .onDisappear {
+            viewModel.saveNow()
+        }
+        .sheet(item: $objects) { session in
+            ObjectEditorView(meta: viewModel.notebookMeta, repository: viewModel.repository,
+                             texts: session.texts, images: session.images, center: session.center, strokes: session.strokes) { texts, images in
+                if viewModel.currentPageIndex != session.id { viewModel.goToPage(session.id) }
+                viewModel.replaceObjects(texts: texts, images: images)
+                viewModel.saveNow()
+            }
+        }
+        .sheet(isPresented: $showPages) {
+            NavigationStack {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 120))], spacing: 20) {
+                        ForEach(0..<viewModel.notebookMeta.pageCount, id: \.self) { index in
+                            Button {
+                                viewModel.goToPage(index)
+                                showPages = false
+                            } label: {
+                                VStack {
+                                    if let data = viewModel.repository.readPageThumb(id: viewModel.notebookMeta.id, index: index),
+                                       let image = UIImage(data: data) {
+                                        Image(uiImage: image).resizable().scaledToFit().frame(height: 120)
+                                    } else {
+                                        Image(systemName: "doc").font(.largeTitle).frame(height: 120)
+                                    }
+                                    Text("Halaman \(index + 1)")
+                                        .bold(index == viewModel.currentPageIndex)
+                                }
+                            }
+                        }
+                    }.padding()
+                }
+                .navigationTitle("Daftar halaman")
+                .toolbar { Button("Tutup") { showPages = false } }
+            }
+        }
+        .confirmationDialog(
+            "Hapus halaman ini?",
+            isPresented: $showDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Hapus", role: .destructive) {
+                viewModel.deleteCurrentPage()
+            }
+            Button("Batal", role: .cancel) {}
+        }
     }
 
     private var topBar: some View {
         HStack {
+            Button {
+                guard viewModel.saveBeforeExit() else { return }
+                viewModel.saveThumbnail()
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(Color(uiColor: TulisPalette.uiInk))
+                    .frame(width: 44, height: 44)
+            }
+            .background(Color(uiColor: TulisPalette.uiCard))
+            .cornerRadius(12)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(Color(uiColor: TulisPalette.uiInk), lineWidth: 2)
+            )
+
             HStack(spacing: 8) {
                 Image(systemName: "book.closed")
                     .font(.system(size: 18, weight: .bold))
@@ -84,6 +213,12 @@ public struct EditorInfiniteView: View {
             )
 
             Spacer()
+
+            if viewModel.isSaving {
+                ProgressView()
+                    .tint(Color(uiColor: TulisPalette.uiInk))
+                    .frame(width: 32, height: 44)
+            }
 
             HStack(spacing: 2) {
                 Button {
@@ -139,6 +274,60 @@ public struct EditorInfiniteView: View {
                     .stroke(Color(uiColor: TulisPalette.uiInk), lineWidth: 2)
             )
         }
+    }
+
+    private var pageControls: some View {
+        HStack(spacing: 6) {
+            Button {
+                viewModel.previousPage()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .frame(width: 34, height: 34)
+            }
+            .disabled(viewModel.currentPageIndex == 0)
+
+            Button {
+                viewModel.saveThumbnail()
+                showPages = true
+            } label: {
+                Label("\(viewModel.currentPageIndex + 1) / \(viewModel.notebookMeta.pageCount)", systemImage: "square.grid.2x2")
+                    .font(.system(size: 14, weight: .medium, design: .rounded))
+                    .lineLimit(1).minimumScaleFactor(0.7).frame(width: 98)
+            }
+            .accessibilityLabel("Daftar halaman")
+
+            Button {
+                viewModel.nextPage()
+            } label: {
+                Image(systemName: "chevron.right")
+                    .frame(width: 34, height: 34)
+            }
+            .disabled(viewModel.currentPageIndex >= viewModel.notebookMeta.pageCount - 1)
+
+            Button {
+                viewModel.addPage()
+            } label: {
+                Image(systemName: "plus")
+                    .frame(width: 34, height: 34)
+            }
+
+            if viewModel.notebookMeta.pageCount > 1 {
+                Button {
+                    showDeleteConfirmation = true
+                } label: {
+                    Image(systemName: "trash")
+                        .frame(width: 34, height: 34)
+                }
+            }
+        }
+        .foregroundColor(Color(uiColor: TulisPalette.uiInk))
+        .padding(.horizontal, 8)
+        .background(Color(uiColor: TulisPalette.uiCard))
+        .cornerRadius(10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color(uiColor: TulisPalette.uiInk), lineWidth: 2)
+        )
     }
 
     private var zoomIndicator: some View {
